@@ -67,12 +67,18 @@ func main() {
 		os.Exit(updateMap(mapsPidArg(), mapsNameArg()))
 	case command.LoadProg:
 		os.Exit(loadProg())
+	case command.GetProgFD:
+		os.Exit(probeRestrictedBPFOp(command.GetProgFD))
+	case command.GetMapFD:
+		os.Exit(probeRestrictedBPFOp(command.GetMapFD))
+	case command.GetPinnedObject:
+		os.Exit(probeRestrictedBPFOp(command.GetPinnedObject))
 	case command.GetLinkFD:
-		os.Exit(probeBPFLinkOp(command.GetLinkFD))
+		os.Exit(probeRestrictedBPFOp(command.GetLinkFD))
 	case command.UpdateLink:
-		os.Exit(probeBPFLinkOp(command.UpdateLink))
+		os.Exit(probeRestrictedBPFOp(command.UpdateLink))
 	case command.DetachLink:
-		os.Exit(probeBPFLinkOp(command.DetachLink))
+		os.Exit(probeRestrictedBPFOp(command.DetachLink))
 	case command.Sleep:
 		// fd 3 is the readiness pipe from startProtectedChild. Writing it means
 		// this exec has finished, so the agent's exec hook has already run.
@@ -582,7 +588,7 @@ func loadProg() int {
 	return command.ExitAccessible
 }
 
-func probeBPFLinkOp(op string) int {
+func probeRestrictedBPFOp(op string) int {
 	invalid := ^uint32(0) // turning a uint32 into a huge value by flipping all of the bits
 	attr := struct {
 		LinkFD    uint32
@@ -600,6 +606,13 @@ func probeBPFLinkOp(op string) int {
 	)
 
 	switch op {
+	case command.GetProgFD:
+		cmd = unix.BPF_PROG_GET_FD_BY_ID
+	case command.GetMapFD:
+		cmd = unix.BPF_MAP_GET_FD_BY_ID
+	case command.GetPinnedObject:
+		cmd = unix.BPF_OBJ_GET
+		size = unsafe.Sizeof(attr)
 	case command.GetLinkFD:
 		cmd = unix.BPF_LINK_GET_FD_BY_ID
 	case command.UpdateLink:
@@ -608,7 +621,7 @@ func probeBPFLinkOp(op string) int {
 	case command.DetachLink:
 		cmd = unix.BPF_LINK_DETACH
 	default:
-		fmt.Fprintf(os.Stderr, "unknown BPF link operation %q\n", op)
+		fmt.Fprintf(os.Stderr, "unknown restricted BPF operation %q\n", op)
 		return command.ExitError
 	}
 
