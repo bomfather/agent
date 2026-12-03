@@ -24,13 +24,13 @@ flags:
   disable_bpf_ops: false
 `
 
-// unsecuredMapsPolicy leaves secure_maps off so a foreign process can read
-// bomfather_ map names, isolating the secure_maps behaviour.
+// unsecuredMapsPolicy turns off both protections so a foreign process can
+// open maps by ID and read their names.
 const unsecuredMapsPolicy = `
 flags:
   security_level: "sandbox"
   secure_maps: false
-  disable_bpf_ops: false
+  disable_bpf_ops: true
 `
 
 // unrestrictedBPFOpsPolicy disables the BPF-ops restriction entirely
@@ -60,9 +60,9 @@ attributes:
 `, execPath)
 }
 
-// TestMapSecurityBlocksForeignAccess runs the real agent under two policies and
-// uses the maps helper (a foreign process) to confirm secure_maps controls
-// whether bomfather_ map names are readable, and restrict_bpf_ops blocks writes.
+// TestMapSecurityBlocksForeignAccess isolates secure_maps for map reads:
+// otherwise restrict_bpf_ops denies BPF_MAP_GET_FD_BY_ID before secure_maps
+// can check the map. The write case keeps both protections enabled.
 //
 // Each scenario runs its own agent and stops it before the next starts, so only
 // one agent binds the metrics port at a time.
@@ -73,15 +73,12 @@ func TestMapSecurityBlocksForeignAccess(t *testing.T) {
 
 	helper := buildTestBinary(t)
 
-	t.Run("secured: reads and writes are blocked", func(t *testing.T) {
-		pid, stop := runMapSecurityAgent(t, securedPolicy)
+	t.Run("secure maps: reads are blocked", func(t *testing.T) {
+		pid, stop := runMapSecurityAgent(t, unrestrictedBPFOpsPolicy)
 		defer stop()
 
 		if code := runMapsHelper(t, helper, command.List, pid); code != command.ExitBlocked {
 			t.Fatalf("reading bomfather_ map names should be blocked, got exit %d (want %d)", code, command.ExitBlocked)
-		}
-		if code := runMapsHelper(t, helper, command.Update, pid); code != command.ExitBlocked {
-			t.Fatalf("updating a bomfather_ map should be blocked, got exit %d (want %d)", code, command.ExitBlocked)
 		}
 	})
 
@@ -91,6 +88,15 @@ func TestMapSecurityBlocksForeignAccess(t *testing.T) {
 
 		if code := runMapsHelper(t, helper, command.List, pid); code != command.ExitAccessible {
 			t.Fatalf("reading bomfather_ map names should be allowed, got exit %d (want %d)", code, command.ExitAccessible)
+		}
+	})
+
+	t.Run("secured: writes are blocked", func(t *testing.T) {
+		pid, stop := runMapSecurityAgent(t, securedPolicy)
+		defer stop()
+
+		if code := runMapsHelper(t, helper, command.Update, pid); code != command.ExitBlocked {
+			t.Fatalf("updating a bomfather_ map should be blocked, got exit %d (want %d)", code, command.ExitBlocked)
 		}
 	})
 }
@@ -204,19 +210,22 @@ func TestBPFProgLoadAllowlist(t *testing.T) {
 	})
 }
 
-func TestBPFLinkOperations(t *testing.T) {
+func TestRestrictedBPFOperations(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root")
 	}
 
 	helper := buildTestBinary(t)
 	operations := []string{
+		command.GetProgFD,
+		command.GetMapFD,
+		command.GetPinnedObject,
 		command.GetLinkFD,
 		command.UpdateLink,
 		command.DetachLink,
 	}
 
-	t.Run("not allowlisted: link operations are blocked", func(t *testing.T) {
+	t.Run("not allowlisted: restricted operations are blocked", func(t *testing.T) {
 		_, stop := runMapSecurityAgent(t, securedPolicy)
 		defer stop()
 
@@ -227,7 +236,7 @@ func TestBPFLinkOperations(t *testing.T) {
 		}
 	})
 
-	t.Run("allowlisted: link operations reach kernel validation", func(t *testing.T) {
+	t.Run("allowlisted: restricted operations reach kernel validation", func(t *testing.T) {
 		_, stop := runMapSecurityAgent(t, bpfOpsAllowlistPolicy(helper))
 		defer stop()
 
@@ -238,7 +247,7 @@ func TestBPFLinkOperations(t *testing.T) {
 		}
 	})
 
-	t.Run("bpf ops unrestricted: link operations reach kernel validation", func(t *testing.T) {
+	t.Run("bpf ops unrestricted: restricted operations reach kernel validation", func(t *testing.T) {
 		_, stop := runMapSecurityAgent(t, unrestrictedBPFOpsPolicy)
 		defer stop()
 
