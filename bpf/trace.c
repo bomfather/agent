@@ -64,6 +64,9 @@ const volatile int pid_target = 0; // Volatile constant for the target PID; if 0
 
 #define VIOL_FSVERITY_DENIED 17
 #define VIOL_WX_DENIED 18
+#define VIOL_BPF_PROG_GET_FD_BY_ID 19
+#define VIOL_BPF_MAP_GET_FD_BY_ID 20
+#define VIOL_BPF_OBJ_GET 21
 
 #define FSVERITY_MAX_DIGEST_SIZE 64
 
@@ -1875,6 +1878,12 @@ static __always_inline bool enforce_bpf_op_policy(int cmd) {
         push_violation("bpf_prog_load", VIOL_BPF_LOAD, &process);
     else if (cmd == BPF_OBJ_PIN)
         push_violation("bpf_obj_pin", VIOL_BPF_PIN, &process);
+    else if (cmd == BPF_PROG_GET_FD_BY_ID)
+        push_violation("bpf_prog_get_fd_by_id", VIOL_BPF_PROG_GET_FD_BY_ID, &process);
+    else if (cmd == BPF_MAP_GET_FD_BY_ID)
+        push_violation("bpf_map_get_fd_by_id", VIOL_BPF_MAP_GET_FD_BY_ID, &process);
+    else if (cmd == BPF_OBJ_GET)
+        push_violation("bpf_obj_get", VIOL_BPF_OBJ_GET, &process);
     else
         push_violation("bpf_map_write", VIOL_MAP_SECURITY, &process);
 
