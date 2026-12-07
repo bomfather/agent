@@ -157,6 +157,7 @@ func UpdateEBPFContainerContext(ctx context.Context, logger *slog.Logger, contai
 				containers, err := runtimeClient.ListContainers(ctx, &runtimev1.ListContainersRequest{})
 				if err != nil {
 					logger.Error("failed to list containers", "error", err)
+					continue
 				}
 				for _, container := range containers.Containers {
 					if container.GetState() != runtimev1.ContainerState_CONTAINER_RUNNING {
