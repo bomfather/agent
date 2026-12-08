@@ -51,6 +51,9 @@ func NewReport(families map[string]*dto.MetricFamily) Report {
 
 	for _, name := range names {
 		family := families[name]
+		if family == nil {
+			continue
+		}
 		metricFamily := MetricFamily{
 			Name:   name,
 			Type:   strings.ToLower(family.GetType().String()),
@@ -59,6 +62,9 @@ func NewReport(families map[string]*dto.MetricFamily) Report {
 		}
 
 		for _, metric := range family.Metric {
+			if metric == nil {
+				continue
+			}
 			value := Value{Labels: make(map[string]string, len(metric.Label))}
 			for _, label := range metric.Label {
 				value.Labels[label.GetName()] = label.GetValue()

@@ -222,6 +222,29 @@ func TestPruneBPFPrograms(t *testing.T) {
 	}
 }
 
+func TestMapHelpersRejectNilCollection(t *testing.T) {
+	coll := &ebpf.Collection{Maps: map[string]*ebpf.Map{"test_map": nil}}
+
+	tests := []struct {
+		name string
+		fn   func() error
+	}{
+		{name: "UpdateMap nil collection", fn: func() error { return UpdateMap(nil, "test_map", uint32(1), uint32(1)) }},
+		{name: "DeleteKeyFromMap nil collection", fn: func() error { return DeleteKeyFromMap(nil, "test_map", uint32(1)) }},
+		{name: "ReplaceMapEntries nil collection", fn: func() error { return ReplaceMapEntries[uint32, uint32](nil, "test_map", nil) }},
+		{name: "UpdateMap nil map", fn: func() error { return UpdateMap(coll, "test_map", uint32(1), uint32(1)) }},
+		{name: "DeleteKeyFromMap nil map", fn: func() error { return DeleteKeyFromMap(coll, "test_map", uint32(1)) }},
+		{name: "ReplaceMapEntries nil map", fn: func() error { return ReplaceMapEntries[uint32, uint32](coll, "test_map", nil) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.fn(); err == nil {
+				t.Fatal("got nil error")
+			}
+		})
+	}
+}
+
 func TestReplaceMapEntriesRemapsKeys(t *testing.T) {
 	testMap, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type:       ebpf.Hash,

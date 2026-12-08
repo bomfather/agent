@@ -467,10 +467,23 @@ func createEventSources(coll *ebpf.Collection, programLinks []link.Link) (*ringb
 	return openatReader, execveReader, violationReader, nil
 }
 
-func UpdateMap(coll *ebpf.Collection, mapName string, key any, value any) error {
+func collectionMap(coll *ebpf.Collection, mapName string) (*ebpf.Map, error) {
+	if coll == nil {
+		return nil, fmt.Errorf("eBPF collection is nil")
+	}
+
 	m, ok := coll.Maps[mapName]
-	if !ok {
-		return fmt.Errorf("map %q not found", mapName)
+	if !ok || m == nil {
+		return nil, fmt.Errorf("map %q not found", mapName)
+	}
+
+	return m, nil
+}
+
+func UpdateMap(coll *ebpf.Collection, mapName string, key any, value any) error {
+	m, err := collectionMap(coll, mapName)
+	if err != nil {
+		return err
 	}
 
 	if err := m.Update(key, value, ebpf.UpdateAny); err != nil {
@@ -481,17 +494,17 @@ func UpdateMap(coll *ebpf.Collection, mapName string, key any, value any) error 
 }
 
 func DeleteKeyFromMap(coll *ebpf.Collection, mapName string, key any) error {
-	m, ok := coll.Maps[mapName]
-	if !ok {
-		return fmt.Errorf("map %q not found", mapName)
+	m, err := collectionMap(coll, mapName)
+	if err != nil {
+		return err
 	}
 	return m.Delete(key)
 }
 
 func ReplaceMapEntries[K comparable, V any](coll *ebpf.Collection, mapName string, entries map[any]any) error {
-	m, ok := coll.Maps[mapName]
-	if !ok {
-		return fmt.Errorf("map %q not found", mapName)
+	m, err := collectionMap(coll, mapName)
+	if err != nil {
+		return err
 	}
 
 	it := m.Iterate()
@@ -679,9 +692,9 @@ func freezePolicyMaps(coll *ebpf.Collection) error {
 
 func freezeMaps(coll *ebpf.Collection, names ...string) error {
 	for _, name := range names {
-		m, ok := coll.Maps[name]
-		if !ok {
-			return fmt.Errorf("map %q not found", name)
+		m, err := collectionMap(coll, name)
+		if err != nil {
+			return err
 		}
 		if err := m.Freeze(); err != nil {
 			return fmt.Errorf("freeze %q: %w", name, err)
