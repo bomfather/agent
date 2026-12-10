@@ -191,7 +191,8 @@ func TestHTTPRequestHandler(t *testing.T) {
 	h := newAPIHandler(store, nil)
 
 	w := httptest.NewRecorder()
-	req, _ := http.NewRequest("POST", "/request", nil)
+	req, err := http.NewRequest(http.MethodPost, "/request", nil)
+	require.NoError(t, err)
 	h.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
@@ -232,7 +233,8 @@ func TestHTTPStopHandler(t *testing.T) {
 		jsonBody, _ := json.Marshal(body)
 
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader(jsonBody))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader(jsonBody))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
@@ -258,7 +260,8 @@ func TestHTTPStopHandler(t *testing.T) {
 
 	t.Run("Invalid JSON", func(t *testing.T) {
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader([]byte("invalid json")))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader([]byte("invalid json")))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
@@ -274,7 +277,8 @@ func TestHTTPStopHandler(t *testing.T) {
 		jsonBody, _ := json.Marshal(invalidBody)
 
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader(jsonBody))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader(jsonBody))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
@@ -287,7 +291,8 @@ func TestHTTPStopHandler(t *testing.T) {
 
 	t.Run("Used Nonce", func(t *testing.T) {
 		// Mark as used using atomic operation
-		challenge, _ := store.GetChallenge(nonce)
+		challenge, exists := store.GetChallenge(nonce)
+		require.True(t, exists)
 		atomic.StoreUint32(&challenge.used, 1)
 
 		// Recreate body for this subtest
@@ -295,7 +300,8 @@ func TestHTTPStopHandler(t *testing.T) {
 		jsonBody, _ := json.Marshal(body)
 
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader(jsonBody))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader(jsonBody))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
@@ -308,7 +314,8 @@ func TestHTTPStopHandler(t *testing.T) {
 
 	t.Run("Expired Nonce", func(t *testing.T) {
 		// Reset used, set old timestamp
-		challenge, _ := store.GetChallenge(nonce)
+		challenge, exists := store.GetChallenge(nonce)
+		require.True(t, exists)
 		challenge.CreatedAt = time.Now().Add(-10 * time.Minute)
 		atomic.StoreUint32(&challenge.used, 0)
 		store.challenges.Store(nonce, challenge)
@@ -318,7 +325,8 @@ func TestHTTPStopHandler(t *testing.T) {
 		jsonBody, _ := json.Marshal(body)
 
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader(jsonBody))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader(jsonBody))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
@@ -340,7 +348,8 @@ func TestHTTPStopHandler(t *testing.T) {
 		invalidSigJson, _ := json.Marshal(invalidSigBody)
 
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader(invalidSigJson))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader(invalidSigJson))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
@@ -365,7 +374,8 @@ func TestHTTPStopHandler(t *testing.T) {
 		h := newAPIHandler(nilCallbackStore, nil)
 
 		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/stop", bytes.NewReader(testJSON))
+		req, err := http.NewRequest(http.MethodPost, "/stop", bytes.NewReader(testJSON))
+		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(w, req)
 
