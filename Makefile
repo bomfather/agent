@@ -20,11 +20,13 @@ CI_PACKAGES := ./grpcclient ./secureshutdown ./cri
 PROTOC_GEN_GO_VERSION := v1.36.5
 PROTOC_GEN_GO_GRPC_VERSION := v1.5.1
 GOLANGCI_LINT_VERSION := v2.14.0
+NILAWAY_VERSION := v0.0.0-20261207123437-be94db5d41cc
 GOBIN := $(shell $(GO) env GOBIN)
 ifeq ($(GOBIN),)
 GOBIN := $(shell $(GO) env GOPATH)/bin
 endif
 GOLANGCI_LINT := $(GOBIN)/golangci-lint
+NILAWAY := $(GOBIN)/nilaway
 
 .PHONY: all build $(BIN) bpf proto tools lint-tools lint init test coverage coverage-ci coverage-full ci test-integration tidy vendor fmt clean \
 	build-agent build-bpf build-proto docker
@@ -70,9 +72,14 @@ lint-tools:
 	if [ "$$installed" != "$$want" ]; then \
 		$(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION); \
 	fi
+	@installed=$$($(GO) version -m "$(NILAWAY)" 2>/dev/null | awk '$$1 == "mod" && $$2 == "go.uber.org/nilaway" {print $$3}'); \
+	if [ "$$installed" != "$(NILAWAY_VERSION)" ]; then \
+		GOBIN="$(GOBIN)" $(GO) install go.uber.org/nilaway/cmd/nilaway@$(NILAWAY_VERSION); \
+	fi
 
 lint: bpf proto lint-tools
 	$(GOLANGCI_LINT) run ./...
+	GOFLAGS="$(MOD)" "$(NILAWAY)" -include-pkgs=github.com/bomfather/bomfather/agent -experimental-anonymous-function ./...
 
 init:
 	git submodule update --init --recursive
