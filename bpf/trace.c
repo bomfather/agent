@@ -145,10 +145,10 @@ const volatile bool enable_inode_cache_stats = false;
 #define INVALID_MNT_NS_ID 0
 #define INVALID_ACCESS_INDEX ((__u32)-1)
 
-#define INODE_POLICY_CACHE_NO_POLICY 0
-#define INODE_POLICY_CACHE_ACCESS_INDEX 1
-#define INODE_POLICY_CACHE_GLOBAL_READ_ONLY 2
-#define INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO 3
+#define INODE_POLICY_CACHE_NO_POLICY 1
+#define INODE_POLICY_CACHE_ACCESS_INDEX 2
+#define INODE_POLICY_CACHE_GLOBAL_READ_ONLY 3
+#define INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO 4
 
 struct container_id {
     u64 cgroup_id;
@@ -1461,17 +1461,17 @@ static __always_inline bool allow_procstat_ptrace(struct task_struct *child, uns
 // enforce_access_policy helper functions
 static __always_inline bool is_trusted_executable(const char *filename);
 static __always_inline struct can_access_result can_access_path(const char *filename, int length, int open_mode);
-static __always_inline void update_inode_cache(struct inode_cache_key *inode_key, int type, u32 access_index);
+static __always_inline void update_inode_cache(struct inode_cache_key *inode_key, u64 inode_number, int type, u32 access_index);
 
-static __always_inline int enforce_access_policy(int open_mode, char *filename, struct process_id *process_id, u32 filename_length, struct inode_cache_key *inode_key) {
+static __always_inline int enforce_access_policy(int open_mode, char *filename, struct process_id *process_id, u32 filename_length, struct inode_cache_key *inode_key, u64 inode_number) {
     if (open_mode == ACCESS_WRITE && is_trusted_executable(filename)) {
-        update_inode_cache(inode_key, INODE_POLICY_CACHE_NO_POLICY, 0);
+        update_inode_cache(inode_key, inode_number, INODE_POLICY_CACHE_NO_POLICY, 0);
         push_violation(filename, VIOL_TRUSTED, process_id);
         return return_value();
     }
 
    struct can_access_result access_result = can_access_path(filename, filename_length, open_mode);
-   update_inode_cache(inode_key, access_result.access_type, access_result.access_index);
+   update_inode_cache(inode_key, inode_number, access_result.access_type, access_result.access_index);
 
    if (access_result.can_access == false) {
        push_violation(filename, VIOL_RESTRICTED, process_id);
@@ -1487,7 +1487,7 @@ static __always_inline bool is_trusted_executable(const char *filename) {
     return trusted != NULL;
 }
 
-static __always_inline void update_inode_cache(struct inode_cache_key *inode_key, int type, u32 access_index) {
+static __always_inline void update_inode_cache(struct inode_cache_key *inode_key, u64 inode_number, int type, u32 access_index) {
     if (inode_key) {
         struct inode_policy_cache_value cache_value = {};
         if (type == INODE_POLICY_CACHE_NO_POLICY) {
@@ -1498,6 +1498,7 @@ static __always_inline void update_inode_cache(struct inode_cache_key *inode_key
             cache_value.state = type;
             cache_value.access_index = access_index;
         }
+        cache_value.inode_number = inode_number;
         bpf_map_update_elem(&bomfather_inode_policy_cache, inode_key, &cache_value, BPF_ANY);
         inode_cache_stats_inc(INODE_CACHE_STATS_FILLS);
     }
@@ -2167,7 +2168,7 @@ int BPF_PROG(lsm_file_open, struct file *file) {
         if (task_ctx && build_inode_cache_key(file, inode, &inode_key, task)) {
             struct inode_policy_cache_value *cached = bpf_map_lookup_elem(&bomfather_inode_policy_cache, &inode_key); // look up the inode cache
 
-            if (cached && (cached->state == INODE_POLICY_CACHE_NO_POLICY ||
+            if (cached && cached->inode_number == inode->i_ino && (cached->state == INODE_POLICY_CACHE_NO_POLICY ||
                            cached->state == INODE_POLICY_CACHE_GLOBAL_READ_ONLY ||
                            cached->state == INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO ||
                            (cached->state == INODE_POLICY_CACHE_ACCESS_INDEX &&
@@ -2310,7 +2311,7 @@ int BPF_PROG(tail_call_security_check, struct file *file) {
             inode_cache_stats_inc(INODE_CACHE_STATS_MISSES_WALK);
         }
         struct inode_cache_key *cache_key_for_write = inode_key_ready ? &inode_key : NULL;
-        int ret = enforce_access_policy(file_info->open_mode, file_info->filename, &file_info->process, file_info->filepath_length, cache_key_for_write);
+        int ret = enforce_access_policy(file_info->open_mode, file_info->filename, &file_info->process, file_info->filepath_length, cache_key_for_write, inode_key_ready ? inode->i_ino : 0);
         if (ret != 0) {
             return ret;
         }
@@ -2417,10 +2418,10 @@ int BPF_PROG(lsm_path_rename, struct path *old_dir, struct dentry *old_dentry, s
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    if (enforce_access_policy(ACCESS_WRITE, old_path_str, &process_id, old_length, NULL) != 0) {
+    if (enforce_access_policy(ACCESS_WRITE, old_path_str, &process_id, old_length, NULL, 0) != 0) {
         return return_value();
     }
-    return enforce_access_policy(ACCESS_WRITE, new_path_str, &process_id, new_length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, new_path_str, &process_id, new_length, NULL, 0);
 }
 
 SEC("lsm/path_unlink")
@@ -2435,7 +2436,7 @@ int BPF_PROG(lsm_path_unlink, struct path *dir, struct dentry *dentry) {
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL, 0);
 }
 
 SEC("lsm/path_truncate")
@@ -2449,7 +2450,7 @@ int BPF_PROG(lsm_path_truncate, const struct path *path) {
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL, 0);
 }
 
 SEC("lsm/path_rmdir")
@@ -2471,7 +2472,7 @@ int BPF_PROG(lsm_path_rmdir, struct path *dir, struct dentry *dentry) {
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL, 0);
 }
 
 // ----------------- PROCESS START HOOKS -----------------
