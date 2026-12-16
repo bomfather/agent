@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -369,6 +370,13 @@ func loadEBPFCollection(bpfProgram []byte, kernel615Plus bool, disableBPFOps boo
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(bpfProgram))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load eBPF program: %w", err)
+	}
+	statusReadMode := spec.Variables["use_ordered_inode_status_read"]
+	if statusReadMode == nil {
+		return nil, errors.New("eBPF program is missing use_ordered_inode_status_read")
+	}
+	if err := statusReadMode.Set(runtime.GOARCH != "amd64"); err != nil {
+		return nil, fmt.Errorf("failed to set inode cache status read mode: %w", err)
 	}
 
 	pruneBPFPrograms(spec, kernel615Plus, disableBPFOps)

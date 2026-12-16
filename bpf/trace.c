@@ -12,6 +12,7 @@
 /// @description "Process ID to trace."
 const volatile int pid_target = 0; // Volatile constant for the target PID; if 0, trace all PIDs
 const volatile bool enable_inode_cache_stats = false;
+const volatile bool use_ordered_inode_status_read = true;
 
 #define BOMFATHER_RESTRICTED_EXECUTABLE_CHUNK_TO_ID 0
 #define BOMFATHER_GLOBAL_READ_ONLY_CHUNK_TO_ID 1
@@ -749,15 +750,24 @@ static __always_inline bool is_character_device(int mode) {
     return (mode & S_IFMT) == S_IFCHR;
 }
 
+static __always_inline u64 read_inode_bucket_status(struct inode_cache_bucket *bucket) {
+    if (use_ordered_inode_status_read) {
+        return __sync_val_compare_and_swap(&bucket->status, INODE_BUCKET_READY, INODE_BUCKET_READY);
+    }
+
+    u64 status = *(volatile u64 *)&bucket->status;
+    barrier();
+    return status;
+}
+
 static __always_inline struct inode_cache_bucket *lookup_inode_cache(struct inode_cache_entry *entry, u64 mntns_id, u64 mount_id, u32 policy_id) {
     #pragma unroll
     for (u32 i = 0; i < INODE_CACHE_NUMBER_BUCKETS; i++) {
         struct inode_cache_bucket *b = &entry->buckets[i];
-        u64 status = *(volatile u64 *)&b->status;
+        u64 status = read_inode_bucket_status(b);
         if (status != INODE_BUCKET_READY) {
             return NULL;
         }
-        barrier();
         if (b->mntns_id == mntns_id && b->mount_id == mount_id && b->policy_id == policy_id) {
             return b;
         }
@@ -1537,7 +1547,7 @@ static __always_inline void update_inode_cache(struct inode *inode, u64 mntns_id
     struct inode_cache_bucket *target = NULL;
     for (u32 i = 0; i < INODE_CACHE_NUMBER_BUCKETS; i++) {
         struct inode_cache_bucket *b = &entry->buckets[i];
-        u64 status = *(volatile u64 *)&b->status;
+        u64 status = read_inode_bucket_status(b);
         if (status == INODE_BUCKET_WRITING) {
             return;
         }
