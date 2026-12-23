@@ -1874,8 +1874,7 @@ int BPF_PROG(lsm_task_kill, struct task_struct *p, struct kernel_siginfo *info, 
     return 0;
 }
 
-// ----------------- PTRACE SECURITY HOOKS -----------------
-
+// ----------------- INODE HOOKS -----------------
 SEC("lsm/inode_permission")
 int BPF_PROG(lsm_inode_permission, struct inode *inode, int mask)
 {
@@ -1894,6 +1893,33 @@ int BPF_PROG(lsm_inode_permission, struct inode *inode, int mask)
     tctx->procstat_pid = target_pid;
     return 0;
 }
+
+SEC("lsm/inode_link")
+int BPF_PROG(restrict_link, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry, int ret){
+    struct path p = {.mnt = BPF_CORE_READ(old_dir, mnt), .dentry = old_dentry}; // we copy since in this hook the path struct in the arguments is not properly populated
+    u32 old_length = 0;
+    char *old_path_str = get_filename_from_path(&p, TEMP_FILEPATH_PATH_RENAME_OLD, &old_length);
+    if (!old_path_str) {
+        return 0;
+    }
+    p.mnt = BPF_CORE_READ(new_dir, mnt);
+    p.dentry = new_dentry;
+    u32 new_length = 0;
+    char *new_path_str = get_filename_from_path(&p, TEMP_FILEPATH_PATH_RENAME_NEW, &new_length);
+    if (!new_path_str) {
+        return 0;
+    }
+
+    struct process_id process_id = {0};
+    get_process_id(&process_id);
+
+    if (enforce_access_policy(ACCESS_WRITE, old_path_str, &process_id, old_length, NULL) != 0) {
+        return return_value();
+    }
+    return enforce_access_policy(ACCESS_WRITE, new_path_str, &process_id, new_length, NULL);
+}
+
+// ----------------- PTRACE SECURITY HOOKS -----------------
 
 SEC("lsm/ptrace_access_check")
 int BPF_PROG(lsm_ptrace_access_check, struct task_struct *child, unsigned int mode) {
