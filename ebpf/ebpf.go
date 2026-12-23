@@ -213,6 +213,7 @@ var basePrograms = []Program{
 	},
 	&LSMProgram{ProgName: "lsm_file_open"},
 	&LSMProgram{ProgName: "lsm_path_rename"},
+	&LSMProgram{ProgName: "restrict_link"},
 	&LSMProgram{ProgName: "lsm_path_unlink"},
 	&LSMProgram{ProgName: "lsm_path_rmdir"},
 	&LSMProgram{ProgName: "lsm_path_truncate"},
