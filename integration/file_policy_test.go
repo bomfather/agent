@@ -17,7 +17,8 @@ func TestProtectedFileAndTrustedExecutableDenyHardLinks(t *testing.T) {
 	unregistered := buildTestBinaryAt(t)
 	protectedFile := writeSecret(t, t.TempDir())
 	linkDir := t.TempDir()
-	runAgent(t, fmt.Sprintf(policyPrefix, trusted, protectedFile, trusted))
+	protectedLinkDir := t.TempDir()
+	runAgent(t, bootstrapPolicyReadAllowedAndRegisterSiblingDir(t, trusted, protectedFile, protectedLinkDir, trusted))
 
 	assertCanRead(t, trusted, protectedFile)
 	assertReadDenied(t, unregistered, protectedFile, fmt.Sprintf("unregistered %s read protected file %s", unregistered, protectedFile))
@@ -34,6 +35,11 @@ func TestProtectedFileAndTrustedExecutableDenyHardLinks(t *testing.T) {
 	t.Run("trusted executable", func(t *testing.T) {
 		if err := os.Link(trusted, filepath.Join(linkDir, "executable")); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("hard link for trusted executable should be denied: %v", err)
+		}
+	})
+	t.Run("protected destination", func(t *testing.T) {
+		if err := os.Link(unregistered, filepath.Join(protectedLinkDir, "link")); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("hard link into protected directory should be denied: %v", err)
 		}
 	})
 }
