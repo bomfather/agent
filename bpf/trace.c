@@ -11,6 +11,8 @@
 
 /// @description "Process ID to trace."
 const volatile int pid_target = 0; // Volatile constant for the target PID; if 0, trace all PIDs
+const volatile bool enable_inode_cache_stats = false;
+const volatile bool use_ordered_inode_status_read = true;
 
 #define BOMFATHER_RESTRICTED_EXECUTABLE_CHUNK_TO_ID 0
 #define BOMFATHER_GLOBAL_READ_ONLY_CHUNK_TO_ID 1
@@ -70,7 +72,6 @@ const volatile int pid_target = 0; // Volatile constant for the target PID; if 0
 
 #define FSVERITY_MAX_DIGEST_SIZE 64
 
-
 // Index's in tempmap
 #define TEMP_FILEPATH_PATH_CHECK 0
 #define TEMP_FILEPATH_PATH_TRUNCATE 1
@@ -98,6 +99,21 @@ const volatile int pid_target = 0; // Volatile constant for the target PID; if 0
 // Index's for file_info temp map
 #define TEMP_FILE_INFO_FILE_OPEN 0
 #define TEMP_FILE_INFO_BPRM_CHECK 1
+
+// Defenitions for inode cache
+
+// Number of buckets for inode cache value
+#define INODE_CACHE_NUMBER_BUCKETS 4
+
+#define INODE_BUCKET_EMPTY   0
+#define INODE_BUCKET_WRITING 1
+#define INODE_BUCKET_READY   2
+
+#define INODE_POLICY_CACHE_NO_POLICY 1
+#define INODE_POLICY_CACHE_ACCESS_INDEX 2
+#define INODE_POLICY_CACHE_GLOBAL_READ_ONLY 3
+#define INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO 4
+
 
 // Capture one extra argv slot so we can observe the NULL terminator for exact-match policies.
 #define MAX_EXACT_ARGS 64
@@ -148,11 +164,6 @@ const volatile int pid_target = 0; // Volatile constant for the target PID; if 0
 #define INVALID_MNT_NS_ID 0
 #define INVALID_ACCESS_INDEX ((__u32)-1)
 
-#define INODE_POLICY_CACHE_NO_POLICY 0
-#define INODE_POLICY_CACHE_ACCESS_INDEX 1
-#define INODE_POLICY_CACHE_GLOBAL_READ_ONLY 2
-#define INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO 3
-
 struct container_id {
     u64 cgroup_id;
     u64 container_correlation_counter_index;
@@ -188,20 +199,25 @@ struct access_control {
     u32 output_openats;
 };
 
-struct inode_cache_key {
-    u64 mntns_id;
-    u64 mount_id;
-    u64 inode;
-};
 
 struct lpm_key {
     u32 length;
     char data[CHUNK_KEY_SIZE];
 };
 
-struct inode_policy_cache_value {
+
+struct inode_cache_bucket {
+    u64 status; // INODE_BUCKET_EMPTY, INODE_BUCKET_WRITING, or INODE_BUCKET_READY
+    u64 mntns_id;
+    u64 mount_id;
+    u32 policy_id;
     u32 access_index;
-    u8 state;
+    u32 access_type;
+    u32 pad;
+};
+
+struct inode_cache_entry {
+    struct inode_cache_bucket buckets[INODE_CACHE_NUMBER_BUCKETS];
 };
 
 // Define the event structure that will be sent to user space
@@ -429,10 +445,10 @@ struct {
 } bomfather_dir_to_id SEC(".maps");
 
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, 10000);
-    __type(key, struct inode_cache_key);
-    __type(value, struct inode_policy_cache_value);
+    __uint(type, BPF_MAP_TYPE_INODE_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);  // Required for task storage
+    __type(key, int);
+    __type(value, struct inode_cache_entry);
 } bomfather_inode_policy_cache SEC(".maps");
 
 struct {
@@ -705,6 +721,9 @@ struct {
 
 
 static __always_inline void inode_cache_stats_inc(u32 idx) {
+    if (!enable_inode_cache_stats) {
+        return;
+    }
     __u32 zero = 0;
     __u64 *epoch = bpf_map_lookup_elem(&bomfather_inode_cache_stats_epoch_map, &zero);
     if (!epoch) {
@@ -743,6 +762,31 @@ static __always_inline void inode_cache_stats_inc(u32 idx) {
 
 static __always_inline bool is_character_device(int mode) {
     return (mode & S_IFMT) == S_IFCHR;
+}
+
+static __always_inline u64 read_inode_bucket_status(struct inode_cache_bucket *bucket) {
+    if (use_ordered_inode_status_read) {
+        return __sync_val_compare_and_swap(&bucket->status, INODE_BUCKET_READY, INODE_BUCKET_READY);
+    }
+
+    u64 status = *(volatile u64 *)&bucket->status;
+    barrier();
+    return status;
+}
+
+static __always_inline struct inode_cache_bucket *lookup_inode_cache(struct inode_cache_entry *entry, u64 mntns_id, u64 mount_id, u32 policy_id) {
+    #pragma unroll
+    for (u32 i = 0; i < INODE_CACHE_NUMBER_BUCKETS; i++) {
+        struct inode_cache_bucket *b = &entry->buckets[i];
+        u64 status = read_inode_bucket_status(b);
+        if (status != INODE_BUCKET_READY) {
+            return NULL;
+        }
+        if (b->mntns_id == mntns_id && b->mount_id == mount_id && b->policy_id == policy_id) {
+            return b;
+        }
+    }
+    return NULL;
 }
 
 static __always_inline bool should_kill_process() {
@@ -814,7 +858,11 @@ static __always_inline bool is_directory(struct inode *inode, int mode) {
 }
 
 static __always_inline struct task_ctx *get_task_ctx(struct task_struct *task, bool should_create) {
-    return (struct task_ctx *)bpf_task_storage_get(&bomfather_task_security, task, NULL, should_create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
+    return bpf_task_storage_get(&bomfather_task_security, task, NULL, should_create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
+}
+
+static __always_inline struct inode_cache_entry *get_inode_cache_entry(struct inode *inode, bool should_create) {
+    return bpf_inode_storage_get(&bomfather_inode_policy_cache, inode, NULL, should_create ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
 }
 
 static __always_inline void get_boot_id_str(char out[41]) {
@@ -892,48 +940,34 @@ static __always_inline u32 *get_policy_id_for_current_mnt_ns(void) {
     return get_policy_id_for_task_mnt_ns(task);
 }
 
-static __always_inline bool build_inode_cache_key(struct file *file, struct inode *inode, struct inode_cache_key *out) {
-    u32 nlink = 0;
-
-    if (!file || !inode || !out) {
+static __always_inline bool get_inode_cache_key(struct file *file, struct inode *inode, u64 *mntns_id, u64 *mount_id, u32 *policy_id, struct task_struct *task) {
+    if (!file || !inode || !mntns_id || !mount_id || !policy_id || !task) {
         return false;
     }
 
-    if (BPF_CORE_READ_INTO(&nlink, inode, i_nlink)) {
-        return false;
-    }
-
-    if (nlink != 1) {
+    if (inode->i_nlink != 1) {
         inode_cache_stats_inc(INODE_CACHE_STATS_SKIPS_NLINK);
         return false;
     }
 
-    __builtin_memset(out, 0, sizeof(*out));
-
-    struct task_struct *task = bpf_get_current_task_btf();
-    if (!task) {
-        return false;
-    }
+    u32 *policy_id_ptr = get_policy_id_for_task_mnt_ns(task);
+    *policy_id = policy_id_ptr ? *policy_id_ptr : 0;
 
     // get the mount namespace id
-    struct nsproxy *nsproxy = BPF_CORE_READ(task, nsproxy);
+    struct nsproxy *nsproxy = task->nsproxy;
     if (!nsproxy) {
         return false;
     }
 
-    struct mnt_namespace *mnt_ns = BPF_CORE_READ(nsproxy, mnt_ns);
+    struct mnt_namespace *mnt_ns = nsproxy->mnt_ns;
     if (!mnt_ns) {
         return false;
     }
 
-    u32 mnt_ns_inum = 0;
-    if (BPF_CORE_READ_INTO(&mnt_ns_inum, mnt_ns, ns.inum)) {
-        return false;
-    }
-    out->mntns_id = mnt_ns_inum;
+    *mntns_id = (u64)mnt_ns->ns.inum;
 
     // get the mount id
-    struct vfsmount *vfsmnt = BPF_CORE_READ(file, f_path.mnt);
+    struct vfsmount *vfsmnt = file->f_path.mnt;
     if (!vfsmnt) {
         return false;
     }
@@ -945,23 +979,14 @@ static __always_inline bool build_inode_cache_key(struct file *file, struct inod
 
     // newer kernels might have mnt_id_unique, otherwise we use mnt_id
     if (bpf_core_field_exists(mnt->mnt_id_unique)) {
-        if (BPF_CORE_READ_INTO(&out->mount_id, mnt, mnt_id_unique)) {
+        if (!BPF_CORE_READ_INTO(mount_id, mnt, mnt_id_unique)) {
             return false;
         }
     } else {
-        int mount_id = 0;
-        if (BPF_CORE_READ_INTO(&mount_id, mnt, mnt_id)) {
+        if (BPF_CORE_READ_INTO(mount_id, mnt, mnt_id)) {
             return false;
         }
-        out->mount_id = (u64)(u32)mount_id;
     }
-
-    // get the inode number
-    u64 inode_ino = 0;
-    if (BPF_CORE_READ_INTO(&inode_ino, inode, i_ino)) {
-        return false;
-    }
-    out->inode = inode_ino;
 
     return true;
 }
@@ -1521,18 +1546,23 @@ static __always_inline bool allow_procstat_ptrace(struct task_struct *child, uns
 
 // enforce_access_policy helper functions
 static __always_inline bool is_trusted_executable(const char *filename);
-static __always_inline struct can_access_result can_access_path(const char *filename, int length, int open_mode);
-static __always_inline void update_inode_cache(struct inode_cache_key *inode_key, int type, u32 access_index);
+static __always_inline struct can_access_result can_access_path(const char *filename, int length, int open_mode, u32 policy_id);
+static __always_inline void update_inode_cache(struct inode *inode, u64 mntns_id, u64 mount_id, u32 policy_id, int type, u32 access_index);
 
-static __always_inline int enforce_access_policy(int open_mode, char *filename, struct process_id *process_id, u32 filename_length, struct inode_cache_key *inode_key) {
+static __always_inline int enforce_access_policy(int open_mode, char *filename, struct process_id *process_id, u32 filename_length, struct inode *inode, u64 mntns_id, u64 mount_id, u32 policy_id) {
+    if (!inode) {
+        u32 *policy_id_ptr = get_policy_id_for_current_mnt_ns();
+        policy_id = (policy_id_ptr != NULL) ? *policy_id_ptr : 0;
+    }
+
     if (open_mode == ACCESS_WRITE && is_trusted_executable(filename)) {
-        update_inode_cache(inode_key, INODE_POLICY_CACHE_NO_POLICY, 0);
+        update_inode_cache(inode, mntns_id, mount_id, policy_id, INODE_POLICY_CACHE_NO_POLICY, 0);
         push_violation(filename, VIOL_TRUSTED, process_id);
         return return_value();
     }
 
-   struct can_access_result access_result = can_access_path(filename, filename_length, open_mode);
-   update_inode_cache(inode_key, access_result.access_type, access_result.access_index);
+   struct can_access_result access_result = can_access_path(filename, filename_length, open_mode, policy_id);
+   update_inode_cache(inode, mntns_id, mount_id, policy_id, access_result.access_type, access_result.access_index);
 
    if (access_result.can_access == false) {
        push_violation(filename, VIOL_RESTRICTED, process_id);
@@ -1548,20 +1578,49 @@ static __always_inline bool is_trusted_executable(const char *filename) {
     return trusted != NULL;
 }
 
-static __always_inline void update_inode_cache(struct inode_cache_key *inode_key, int type, u32 access_index) {
-    if (inode_key) {
-        struct inode_policy_cache_value cache_value = {};
-        if (type == INODE_POLICY_CACHE_NO_POLICY) {
-            cache_value.state = INODE_POLICY_CACHE_NO_POLICY;
-        } else if (type == INODE_POLICY_CACHE_GLOBAL_READ_ONLY) {
-            cache_value.state = INODE_POLICY_CACHE_GLOBAL_READ_ONLY;
-        } else {
-            cache_value.state = type;
-            cache_value.access_index = access_index;
-        }
-        bpf_map_update_elem(&bomfather_inode_policy_cache, inode_key, &cache_value, BPF_ANY);
-        inode_cache_stats_inc(INODE_CACHE_STATS_FILLS);
+static __always_inline void update_inode_cache(struct inode *inode, u64 mntns_id, u64 mount_id, u32 policy_id, int type, u32 access_index) {
+    if (!inode) {
+        return;
     }
+
+    struct inode_cache_entry *entry = get_inode_cache_entry(inode, true);
+    if (!entry) {
+        return;
+    }
+
+    struct inode_cache_bucket *target = NULL;
+    for (u32 i = 0; i < INODE_CACHE_NUMBER_BUCKETS; i++) {
+        struct inode_cache_bucket *b = &entry->buckets[i];
+        u64 status = read_inode_bucket_status(b);
+        if (status == INODE_BUCKET_WRITING) {
+            return;
+        }
+        if (status == INODE_BUCKET_EMPTY) {
+            target = b;
+            break;
+        }
+        if (b->mntns_id == mntns_id && b->mount_id == mount_id && b->policy_id == policy_id) {
+            return;
+        }
+    }
+
+    // if we can't compare and swap, then another thread has already written to this bucket, so we abort the cache update.
+    if (!target || __sync_val_compare_and_swap(&target->status, INODE_BUCKET_EMPTY, INODE_BUCKET_WRITING) != INODE_BUCKET_EMPTY) {
+        return;
+    }
+
+    barrier();
+    target->mntns_id = mntns_id;
+    target->mount_id = mount_id;
+    target->policy_id = policy_id;
+    target->access_type = type;
+    target->access_index = access_index;
+    barrier();
+
+    // We don't need the return value of the sync_lock_test_and_set, we are just using it to ensure the operation is atomic.
+    // This is to avoid issues on ARM because the barrier won't stop the CPU from storing "READY" before the other fields are updated.
+    __sync_lock_test_and_set(&target->status, INODE_BUCKET_READY);
+    inode_cache_stats_inc(INODE_CACHE_STATS_FILLS);
 }
 
 // can_access_path helper functions
@@ -1571,17 +1630,13 @@ static __always_inline bool task_has_access_for_mode(u32 *access_index, int open
 static __always_inline struct can_access_result allow_access(u32 access_type, u32 access_index);
 static __always_inline struct can_access_result deny_access(u32 access_type, u32 access_index);
 
-static __always_inline struct can_access_result can_access_path(const char *filename, int length, int open_mode) {
+static __always_inline struct can_access_result can_access_path(const char *filename, int length, int open_mode, u32 policy_id) {
     struct task_struct *task = bpf_get_current_task_btf();
     struct task_ctx *task_ctx = get_task_ctx_safe(task);
 
     if (!task_ctx) {
         return allow_access(INODE_POLICY_CACHE_NO_POLICY, 0);
     }
-
-    // Lookup policy_id for current mount namespace (defaults to 0 for unmapped host)
-    u32 *policy_id_ptr = get_policy_id_for_current_mnt_ns();
-    u32 policy_id = (policy_id_ptr != NULL) ? *policy_id_ptr : 0;
 
     u32 access_index = get_access_index_for_filepath(filename, length, policy_id, BOMFATHER_RESTRICTED_EXECUTABLE_CHUNK_TO_ID);
     if (access_index != INVALID_ACCESS_INDEX) {
@@ -1707,7 +1762,6 @@ static u32 get_access_index_for_filepath(const char *filename, int length, u32 p
 }
 
 static u32 create_and_query_lpm(u32 chunk_index, int length, u32 policy_id, u32 file_chunk_id, u32 longest_matching_access_index, const char *filename, u32 map_type) {
-    u32 zero = 0; 
     // we are creating the lpm key from the current file chunk, the previous file chunk id and the policy id.
      u32 input_path_offset = chunk_index * FILE_CHUNK_SIZE;
      u32 input_path_len = 0;
@@ -1718,25 +1772,20 @@ static u32 create_and_query_lpm(u32 chunk_index, int length, u32 policy_id, u32 
          }
      }
  
-     struct lpm_key *key = bpf_map_lookup_elem(&bomfather_temp_lpm_key_buffer, &zero);
-     if (!key) {
-        // If we can't find a key, and a longest matching access index exists, we return that.
-        return longest_matching_access_index;
-     }
-     __builtin_memset(key->data, 0, sizeof(key->data));
-     key->length = (input_path_len + (2 * sizeof(u32))) * 8;
-     __builtin_memcpy(&key->data[0], &policy_id, sizeof(policy_id));
-     __builtin_memcpy(&key->data[sizeof(policy_id)], &file_chunk_id, sizeof(file_chunk_id));
+     struct lpm_key key = {0};
+     key.length = (input_path_len + (2 * sizeof(u32))) * 8;
+     __builtin_memcpy(&key.data[0], &policy_id, sizeof(policy_id));
+     __builtin_memcpy(&key.data[sizeof(policy_id)], &file_chunk_id, sizeof(file_chunk_id));
      if (input_path_len > 0) {
-         copy_chunk_to_buffer(key->data + (2 * sizeof(u32)), filename, input_path_offset, chunk_index);  
+         copy_chunk_to_buffer(key.data + (2 * sizeof(u32)), filename, input_path_offset, chunk_index);  
      }
  
       // and then hit the lpm with the chunks length 
       u32 *access_index = NULL;
       if (map_type == BOMFATHER_RESTRICTED_EXECUTABLE_CHUNK_TO_ID) {
-          access_index = bpf_map_lookup_elem(&bomfather_restricted_executable, key);
+          access_index = bpf_map_lookup_elem(&bomfather_restricted_executable, &key);
       } else if (map_type == BOMFATHER_GLOBAL_READ_ONLY_CHUNK_TO_ID) {
-          access_index = bpf_map_lookup_elem(&bomfather_global_read_only, key);
+          access_index = bpf_map_lookup_elem(&bomfather_global_read_only, &key);
       }
      if (!access_index) {
          return longest_matching_access_index;
@@ -2207,24 +2256,11 @@ int tp_exit_openat2(struct trace_event_raw_sys_exit *ctx)
 SEC("lsm/file_open")
 int BPF_PROG(lsm_file_open, struct file *file) {
     u32 zero = 0;
-    u32 temp_map_index = TEMP_FILE_INFO_FILE_OPEN;
-    u64 id = bpf_get_current_pid_tgid();
-    u32 pid = id >> 32; // Extract the higher 32 bits as the PID
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    struct dentry *dentry = BPF_CORE_READ(file, f_path.dentry);
-    struct inode *inode = BPF_CORE_READ(dentry, d_inode);
-
-    struct file_info *file_info;
-
-    file_info = bpf_map_lookup_elem(&bomfather_file_info_map, &zero);
-
-    if (!file_info) {
-        return 0;
-    }
+    struct inode *inode = file->f_inode;
 
     int open_mode = 0;
 
-    unsigned int flags = BPF_CORE_READ(file, f_flags);
+    unsigned int flags = file->f_flags;
 
     // O_TRUNC truncates the file even when it is opened O_RDONLY.
     if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) {
@@ -2238,30 +2274,39 @@ int BPF_PROG(lsm_file_open, struct file *file) {
     u32 *output_openats = bpf_map_lookup_elem(&bomfather_should_output_openats, &zero);
 
     // we only check the inode cache for repeated reads (if it is a write, we need to build the path)
-    if (open_mode == ACCESS_READ && BPF_CORE_READ(inode, i_nlink) == 1 &&
+    if (open_mode == ACCESS_READ && inode && inode->i_nlink == 1 &&
         !(restrict_gpu && *restrict_gpu) && !(output_openats && *output_openats)) {
-        struct inode_cache_key inode_key = {};
-        struct task_ctx *task_ctx = get_task_ctx_safe(bpf_get_current_task_btf());
+        struct task_struct *task = bpf_get_current_task_btf();
+        struct task_ctx *task_ctx = get_task_ctx_safe(task);
 
-        if (task_ctx && build_inode_cache_key(file, inode, &inode_key)) {
-            struct inode_policy_cache_value *cached = bpf_map_lookup_elem(&bomfather_inode_policy_cache, &inode_key); // look up the inode cache
-
-            if (cached && (cached->state == INODE_POLICY_CACHE_NO_POLICY ||
-                           cached->state == INODE_POLICY_CACHE_GLOBAL_READ_ONLY ||
-                           cached->state == INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO ||
-                           (cached->state == INODE_POLICY_CACHE_ACCESS_INDEX &&
-                            task_has_access_for_mode(&cached->access_index, ACCESS_READ, &task_ctx->access)))) {
-                u8 state = cached->state;
-                inode_cache_stats_inc(INODE_CACHE_STATS_LOOKUPS);
-                inode_cache_stats_inc(state == INODE_POLICY_CACHE_NO_POLICY ? INODE_CACHE_STATS_HITS_NO_POLICY : INODE_CACHE_STATS_HITS_ALLOW);
-                return 0; // if we have the inode cache hit, we can return early and skip building the path
+        if (task_ctx && task_ctx->access.output_openats == 0) {
+            struct inode_cache_entry *inode_cache_entry = get_inode_cache_entry(inode, false);
+            u64 mntns_id = 0;
+            u64 mount_id = 0;
+            u32 policy_id = 0;
+            if (inode_cache_entry && get_inode_cache_key(file, inode, &mntns_id, &mount_id, &policy_id, task)) {
+                struct inode_cache_bucket *cached = lookup_inode_cache(inode_cache_entry, mntns_id, mount_id, policy_id);
+                if (cached &&
+                    (cached->access_type == INODE_POLICY_CACHE_NO_POLICY ||
+                     cached->access_type == INODE_POLICY_CACHE_GLOBAL_READ_ONLY ||
+                     cached->access_type == INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO ||
+                     (cached->access_type == INODE_POLICY_CACHE_ACCESS_INDEX &&
+                      task_has_access_for_mode(&cached->access_index, ACCESS_READ, &task_ctx->access)))) {
+                    inode_cache_stats_inc(INODE_CACHE_STATS_LOOKUPS);
+                    inode_cache_stats_inc(cached->access_type == INODE_POLICY_CACHE_NO_POLICY ? INODE_CACHE_STATS_HITS_NO_POLICY : INODE_CACHE_STATS_HITS_ALLOW);
+                    return 0; // if we have the inode cache hit, we can return early and skip building the path
+                }
             }
         }
     }
 
-    __builtin_memset(file_info->filename, 0, sizeof(file_info->filename));
+    // We only need the file info if we haven't hit the cache.
+    struct file_info *file_info = bpf_map_lookup_elem(&bomfather_file_info_map, &zero);
+    if (!file_info) {
+        return 0;
+    }
 
-    u32 length = get_filename(file, dentry, file_info->filename, sizeof(file_info->filename));
+    u32 length = get_filename(file, file->f_path.dentry, file_info->filename, sizeof(file_info->filename));
     file_info->filepath_length = length;
     file_info->open_mode = open_mode;
 
@@ -2314,11 +2359,7 @@ SEC("lsm/file_open")
 int BPF_PROG(tail_call_security_check, struct file *file) {
     u32 zero = 0;
     u32 temp_map_index = TEMP_FILE_INFO_FILE_OPEN;
-    struct dentry *dentry = BPF_CORE_READ(file, f_path.dentry);
-    struct inode *inode = BPF_CORE_READ(dentry, d_inode);
-    struct inode_cache_key inode_key = {};
-    struct inode_policy_cache_value *inode_policy_cache_entry = NULL;
-    bool inode_key_ready = false;
+    struct inode *inode = file->f_inode;
 
     struct file_info *file_info = bpf_map_lookup_elem(&bomfather_file_info_map, &temp_map_index);
 
@@ -2326,15 +2367,25 @@ int BPF_PROG(tail_call_security_check, struct file *file) {
         return 0;
     }
 
-    struct task_ctx *task_ctx = get_task_ctx_safe(bpf_get_current_task_btf());
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct task_ctx *task_ctx = get_task_ctx_safe(task);
     if (!task_ctx) {
         return return_value();
     }
 
-    inode_key_ready = build_inode_cache_key(file, inode, &inode_key);
-    if (inode_key_ready) {
+    // A missing entry is a miss, not a deny. Only single-link inodes are cached,
+    // matching the file_open fast path, so a hardlink cannot reuse another path's result.
+    struct inode_cache_bucket *cached = NULL;
+    u64 mntns_id = 0;
+    u64 mount_id = 0;
+    u32 policy_id = 0;
+    bool cacheable = get_inode_cache_key(file, inode, &mntns_id, &mount_id, &policy_id, task);
+    if (cacheable) {
         inode_cache_stats_inc(INODE_CACHE_STATS_LOOKUPS);
-        inode_policy_cache_entry = bpf_map_lookup_elem(&bomfather_inode_policy_cache, &inode_key);
+        struct inode_cache_entry *inode_cache_entry = get_inode_cache_entry(inode, false);
+        if (inode_cache_entry) {
+            cached = lookup_inode_cache(inode_cache_entry, mntns_id, mount_id, policy_id);
+        }
     }
 
     // Keep the trusted executable check on every path. The inode cache only
@@ -2345,13 +2396,13 @@ int BPF_PROG(tail_call_security_check, struct file *file) {
     }
 
     bool skip_restricted_filepath_check = false;
-    if (inode_policy_cache_entry) {
-        if (inode_policy_cache_entry->state == INODE_POLICY_CACHE_NO_POLICY) {
+    if (cached) {
+        if (cached->access_type == INODE_POLICY_CACHE_NO_POLICY) {
             inode_cache_stats_inc(INODE_CACHE_STATS_HITS_NO_POLICY);
             skip_restricted_filepath_check = true;
         }
-        if (inode_policy_cache_entry->state == INODE_POLICY_CACHE_ACCESS_INDEX) {
-            if (task_has_access_for_mode(&inode_policy_cache_entry->access_index, file_info->open_mode, &task_ctx->access)) {
+        if (cached->access_type == INODE_POLICY_CACHE_ACCESS_INDEX) {
+            if (task_has_access_for_mode(&cached->access_index, file_info->open_mode, &task_ctx->access)) {
                 inode_cache_stats_inc(INODE_CACHE_STATS_HITS_ALLOW);
                 skip_restricted_filepath_check = true;
             } else {
@@ -2360,7 +2411,7 @@ int BPF_PROG(tail_call_security_check, struct file *file) {
                 return return_value();
             }
         }
-        if (inode_policy_cache_entry->state == INODE_POLICY_CACHE_GLOBAL_READ_ONLY) {
+        if (cached->access_type == INODE_POLICY_CACHE_GLOBAL_READ_ONLY) {
             if (file_info->open_mode == ACCESS_READ) {
                 inode_cache_stats_inc(INODE_CACHE_STATS_HITS_ALLOW);
                 skip_restricted_filepath_check = true;
@@ -2370,8 +2421,8 @@ int BPF_PROG(tail_call_security_check, struct file *file) {
                 return return_value();
             }
         }
-        if (inode_policy_cache_entry->state == INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO) {
-            if (task_has_access_for_mode(&inode_policy_cache_entry->access_index, file_info->open_mode, &task_ctx->access)) {
+        if (cached->access_type == INODE_POLICY_CACHE_ACCESS_INDEX_AND_GLOBAL_RO) {
+            if (task_has_access_for_mode(&cached->access_index, file_info->open_mode, &task_ctx->access)) {
                 inode_cache_stats_inc(INODE_CACHE_STATS_HITS_ALLOW);
                 skip_restricted_filepath_check = true;
             } else if (file_info->open_mode == ACCESS_READ) {
@@ -2387,20 +2438,21 @@ int BPF_PROG(tail_call_security_check, struct file *file) {
 
     if (!skip_restricted_filepath_check) {
         // Only count a cache miss when a lookup was attempted.
-        if (inode_key_ready) {
+        if (cacheable) {
             inode_cache_stats_inc(INODE_CACHE_STATS_MISSES_WALK);
         }
-        struct inode_cache_key *cache_key_for_write = inode_key_ready ? &inode_key : NULL;
-        int ret = enforce_access_policy(file_info->open_mode, file_info->filename, &file_info->process, file_info->filepath_length, cache_key_for_write);
+        int ret = enforce_access_policy(file_info->open_mode, file_info->filename, NULL, file_info->filepath_length, cacheable ? inode : NULL, mntns_id, mount_id, policy_id);
         if (ret != 0) {
             return ret;
         }
     }
 
-    // return early if output openats is not enabled
-    u32 *should_output_openats = bpf_map_lookup_elem(&bomfather_should_output_openats, &zero);
-    if (!should_output_openats || *should_output_openats == 0) {
-        return 0;
+    // return early if neither per-executable nor global output openats is enabled
+    if (task_ctx->access.output_openats == 0) {
+        u32 *should_output_openats = bpf_map_lookup_elem(&bomfather_should_output_openats, &zero);
+        if (!should_output_openats || *should_output_openats == 0) {
+            return 0;
+        }
     }
 
     bpf_tail_call(ctx, &bomfather_file_open_jump_table, 2);
@@ -2498,10 +2550,10 @@ int BPF_PROG(lsm_path_rename, struct path *old_dir, struct dentry *old_dentry, s
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    if (enforce_access_policy(ACCESS_WRITE, old_path_str, &process_id, old_length, NULL) != 0) {
+    if (enforce_access_policy(ACCESS_WRITE, old_path_str, &process_id, old_length, NULL, 0, 0, 0) != 0) {
         return return_value();
     }
-    return enforce_access_policy(ACCESS_WRITE, new_path_str, &process_id, new_length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, new_path_str, &process_id, new_length, NULL, 0, 0, 0);
 }
 
 SEC("lsm/path_unlink")
@@ -2516,7 +2568,7 @@ int BPF_PROG(lsm_path_unlink, struct path *dir, struct dentry *dentry) {
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL, 0, 0, 0);
 }
 
 SEC("lsm/path_truncate")
@@ -2530,7 +2582,7 @@ int BPF_PROG(lsm_path_truncate, const struct path *path) {
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL, 0, 0, 0);
 }
 
 SEC("lsm/path_rmdir")
@@ -2552,7 +2604,7 @@ int BPF_PROG(lsm_path_rmdir, struct path *dir, struct dentry *dentry) {
     struct process_id process_id = {0};
     get_process_id(&process_id);
 
-    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL);
+    return enforce_access_policy(ACCESS_WRITE, path_str, &process_id, length, NULL, 0, 0, 0);
 }
 
 // ----------------- PROCESS START HOOKS -----------------
