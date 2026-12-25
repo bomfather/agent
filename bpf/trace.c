@@ -965,17 +965,13 @@ static __always_inline bool get_inode_cache_key(struct file *file, struct inode 
 
     // newer kernels might have mnt_id_unique, otherwise we use mnt_id
     if (bpf_core_field_exists(mnt->mnt_id_unique)) {
-        u64 unique_id = 0;
-        if (BPF_CORE_READ_INTO(&unique_id, mnt, mnt_id_unique)) {
+        if (!BPF_CORE_READ_INTO(mount_id, mnt, mnt_id_unique)) {
             return false;
         }
-        *mount_id = unique_id;
     } else {
-        int legacy_id = 0;
-        if (BPF_CORE_READ_INTO(&legacy_id, mnt, mnt_id)) {
+        if (BPF_CORE_READ_INTO(mount_id, mnt, mnt_id)) {
             return false;
         }
-        *mount_id = (u64)legacy_id;
     }
 
     return true;
@@ -1573,6 +1569,8 @@ static __always_inline void update_inode_cache(struct inode *inode, u64 mntns_id
     target->access_index = access_index;
     barrier();
 
+    // We don't need the return value of the sync_lock_test_and_set, we are just using it to ensure the operation is atomic.
+    // This is to avoid issues on ARM because the barrier won't stop the CPU from storing "READY" before the other fields are updated.
     __sync_lock_test_and_set(&target->status, INODE_BUCKET_READY);
     inode_cache_stats_inc(INODE_CACHE_STATS_FILLS);
 }
@@ -2242,6 +2240,7 @@ int BPF_PROG(lsm_file_open, struct file *file) {
         }
     }
 
+    // We only need the file info if we haven't hit the cache.
     struct file_info *file_info = bpf_map_lookup_elem(&bomfather_file_info_map, &zero);
     if (!file_info) {
         return 0;
